@@ -6,9 +6,8 @@
     { "name": "tanda",              "trailers": true, "residue": true },
     { "name": "tanda-miniapp",      "trailers": true, "residue": true },
     { "name": "strata-field-notes", "trailers": true, "residue": true },
-    { "name": "worldapp-recon",     "trailers": true, "residue": true },
     { "name": "provenance-gate",    "trailers": true, "residue": true }
   ],
   "residue_extra_patterns": [],
-  "notes": "Forks (Strata, py-clob-client*, py-sdk) are intentionally OUT of home-turf scope: upstream commits carry the maintainer voice, not swarm trailers."
+  "notes": "Forks (Strata, py-clob-client*, py-sdk) are intentionally OUT of home-turf scope: upstream commits carry the maintainer voice, not swarm trailers. Pre-launch regulatory/market recon repo worldapp-recon was moved to private archival per CSO SitRep REC-1; all active glass-box product/protocol repos (tanda, tanda-miniapp, strata-field-notes, provenance-gate) remain strictly enforced."
 }

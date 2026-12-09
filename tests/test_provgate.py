@@ -139,7 +139,8 @@ class SchemaVerdicts(unittest.TestCase):
 class Residue(unittest.TestCase):
     HITS = [".env", "config/.env", "secrets/worldapp.json", "signer.pem", "id_ed25519",
             "node_modules/left-pad/index.js", "src/__pycache__/m.cpython-312.pyc",
-            "out/forge-artifacts/X.json", "state.db", "logs/night.log", "a.SECRET"]
+            "out/forge-artifacts/X.json", "state.db", "logs/night.log", "a.SECRET",
+            "vault.key", "vault.json.enc", "profiles/flux/vault.json.enc", ".hermes-secrets"]
     MISSES = ["README.md", ".env.example", ".env.sample", "src/build.sh", "src/main.py",
               "docs/cache-design.md", "out.json", "token_budget_test.py",
               "src/tokens.py", "package-lock.json"]

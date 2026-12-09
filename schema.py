@@ -121,6 +121,7 @@ def evaluate(sha, subject, committer_iso, parents, author_name, author_email,
 # fnmatch patterns against the full lowercased repo-relative path
 RESIDUE_GLOBS = [
     ".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*",
+    "vault.key", "vault.json.enc", ".hermes-secrets", ".hermes-secrets*",
     "*secret*", "*credential*", "*apikey*", "*api-key*", "*api_key*",
     "*mnemonic*", "*seedphrase*", "*.kdbx", "*.sqlite", "*.sqlite3",
     "state.db", "kanban.db", "*.pyc", "*.pyo", ".ds_store", "thumbs.db", "*.log",
