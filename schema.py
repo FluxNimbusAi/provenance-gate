@@ -39,6 +39,13 @@ def parse_trailer_block(msg):
     start = end
     while start > 0 and lines[start - 1].strip():
         start -= 1
+    if start == 0:
+        # FIX (Tier-2 Bug 1 — squash-merge blank-line): the trailer paragraph
+        # starts at line 0, i.e. there is NO subject/body paragraph above it.
+        # `git interpret-trailers --parse` yields no trailers for such a message
+        # (a subject-only line like "feat: x (#412)" or a trailers-only message
+        # is not a valid trailing paragraph), so the mirror must return [] too.
+        return []
     out = []
     for ln in lines[start:end]:
         if ln[:1] in (" ", "\t") and out:          # continuation line
