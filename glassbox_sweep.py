@@ -82,8 +82,13 @@ def iso_z(dt):
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def sweep_repo(owner, name, cfg, cutoff, cursor_iso):
-    """Returns dict: faults[], violations[], residue[], exempt[], checked, wall, head."""
+def sweep_repo(owner, name, cfg, cutoff, cursor_iso, last_head=None):
+    """Returns dict: faults[], violations[], residue[], exempt[], checked, wall, head.
+
+    last_head: most recently known tip sha. Used as a residue-check fallback when
+    the incremental commit window is empty (head is None) so residue at the tip is
+    not silently skipped on quiet nights (Tier-2 Bug 2b).
+    """
     faults, violations, exempt, checked = [], [], [], 0
     st, repo = api_get(f"{API}/repos/{owner}/{name}")
     if st != 200 or not repo:
@@ -115,6 +120,7 @@ def sweep_repo(owner, name, cfg, cutoff, cursor_iso):
         head = commits[0]["sha"]
 
     seen_shas = set()
+    newest_dt = None                       # newest scanned committer date (cursor anchor)
     for c in commits:
         sha = c["sha"]
         if sha in seen_shas:
@@ -123,6 +129,12 @@ def sweep_repo(owner, name, cfg, cutoff, cursor_iso):
         meta = c.get("commit", {})
         author = meta.get("author") or {}
         committer = meta.get("committer") or {}
+        try:
+            _dt = schema._to_utc(committer.get("date", "1970-01-01T00:00:00Z"))
+            if newest_dt is None or _dt > newest_dt:
+                newest_dt = _dt
+        except Exception:
+            pass
         parents = " ".join(p["sha"] for p in c.get("parents", []))
         ane = (c.get("author") or {}).get("login") or ""
         msg = meta.get("message", "")
@@ -138,8 +150,13 @@ def sweep_repo(owner, name, cfg, cutoff, cursor_iso):
             exempt.append(v)
 
     residue, tree_truncated = [], False
-    if cfg.get("residue", True) and head:
-        st3, tree = api_get(f"{API}/repos/{owner}/{name}/git/trees/{head}?recursive=1")
+    # FIX (Tier-2 Bug 2b — residue left behind): evaluate residue against the
+    # best-known tip. On a quiet night the incremental window is empty (head is
+    # None) and residue at the tip would be silently skipped; fall back to the
+    # last-known head so residue is never left behind.
+    residue_head = head or last_head
+    if cfg.get("residue", True) and residue_head:
+        st3, tree = api_get(f"{API}/repos/{owner}/{name}/git/trees/{residue_head}?recursive=1")
         if st3 != 200 or not tree:
             faults.append(f"API {owner}/{name} tree: HTTP {st3}")
         else:
@@ -153,7 +170,8 @@ def sweep_repo(owner, name, cfg, cutoff, cursor_iso):
     return {"faults": faults, "violations": violations, "residue": residue,
             "exempt": exempt, "checked": checked, "head": head,
             "default_branch": db, "truncated_commits": truncated,
-            "tree_truncated": tree_truncated}
+            "tree_truncated": tree_truncated,
+            "newest_commit_date": iso_z(newest_dt) if newest_dt else None}
 
 
 def needed_calls(n_repos):
@@ -189,8 +207,18 @@ def main():
         rs = state["repos"].setdefault(name, {})
         cursor = None if a.init else rs.get("cursor_iso")
         since = max(filter(None, [cutoff, cursor]), key=lambda s: s) if (cursor and not a.init) else cutoff
-        res = sweep_repo(owner, name, rcfg, cutoff, since if rcfg.get("trailers", True) else None)
-        mut[name] = {"cursor_iso": now, "head": res["head"], "default_branch": res["default_branch"]}
+        res = sweep_repo(owner, name, rcfg, cutoff, since if rcfg.get("trailers", True) else None,
+                         last_head=rs.get("head"))
+        # FIX (Tier-2 Bug 2a — cursor overshoot): advance the cursor to the newest
+        # committer date ACTUALLY SCANNED, not wall-clock `now`. Overshooting to
+        # `now` permanently skips commits pushed after the previous run whose
+        # committer-date is older than that run's wall clock (late pushes, rebases,
+        # clock skew). If nothing was scanned, keep the previous cursor.
+        # FIX (Tier-2 Bug 2b): preserve the last-known tip so residue keeps being
+        # evaluated on quiet nights instead of being left behind (head=None).
+        mut[name] = {"cursor_iso": res.get("newest_commit_date") or cursor,
+                     "head": res["head"] or rs.get("head"),
+                     "default_branch": res["default_branch"]}
 
         known_v = set(rs.get("baseline_violations", []))
         known_r = set(f'{x["path"]}|{x["pattern"]}' for x in rs.get("baseline_residue", []))
