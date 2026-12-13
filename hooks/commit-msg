@@ -1,6 +1,6 @@
 #!/bin/sh
 # commit-msg hook — provenance gate (fail-closed). Copy into .git/hooks/commit-msg.
-# Resolver order: $PROVGATE env, repo-root/provgate.py, installed nimbus scripts copy.
+# Resolver order: $PROVGATE env, repo-root/provgate.py, sibling provenance-gate/provgate.py, $HERMES_HOME/scripts/provgate.py.
 # No resolver found -> REJECT the commit (fail-closed per 2026-11-17 decision).
 # MSYS/Git-Bash fix (2026-11-19): native python.exe never sees /c/... paths —
 # cygpath -m normalizes them to C:/... (idempotent on already-native paths).
@@ -12,7 +12,7 @@ norm() {
         printf '%s' "$1"
     fi
 }
-for PG in "${PROVGATE:-}" "$ROOT/provgate.py" "$HOME/AppData/Local/hermes/profiles/nimbus/scripts/provgate.py" "$HOME/.hermes/profiles/nimbus/scripts/provgate.py"; do
+for PG in "${PROVGATE:-}" "$ROOT/provgate.py" "$ROOT/../provenance-gate/provgate.py" "${HERMES_HOME:+$HERMES_HOME/scripts/provgate.py}" "$HOME/.local/share/provgate/provgate.py"; do
     if [ -n "$PG" ] && [ -f "$PG" ]; then
         exec python "$(norm "$PG")" check-message -F "$(norm "$1")"
     fi
