@@ -92,6 +92,15 @@ class SchemaVerdicts(unittest.TestCase):
         v = self._ev(GOOD.replace("Executed-By: Nimbus", "Executed-By: Skynet"))
         self.assertEqual(v["status"], "violations")
 
+    def test_ag_cic_guru_roster(self):
+        msg_exec = GOOD.replace("Executed-By: Nimbus (COO, PC node)", "Executed-By: AG-CIC-Guru")
+        self.assertEqual(self._ev(msg_exec)["status"], "conformant")
+        msg_adj = "\n".join(
+            "Adjudicated-By: AG-CIC-Guru" if ln.startswith("Adjudicated-By:") else ln
+            for ln in GOOD.splitlines()
+        ) + "\n"
+        self.assertEqual(self._ev(msg_adj)["status"], "conformant")
+
     def test_pending_adjudication_visible_debt(self):
         v = self._ev(GOOD.replace(
             "Adjudicated-By: d3b0m3n (glass-box directive 2026-11-17)",

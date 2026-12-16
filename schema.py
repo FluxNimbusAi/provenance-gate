@@ -14,7 +14,7 @@ CUTOFF_UTC = "2026-11-17T00:00:00Z"
 
 CORE_ROSTER = ("Flux", "Nimbus", "Harley")  # 2/3 quorum core (owner architecture lock 2026-12-13)
 AUX_MOBILE = ("Tufai", "Xixi")  # laptop AUX: non-voting, exempt from stale_sitrep/unread gates
-ROSTER = r"(Flux|Nimbus|Harley|Tufai|Xixi|d3b0m3n|Farrow)"
+ROSTER = r"(Flux|Nimbus|Harley|Tufai|Xixi|AG-CIC-Guru|d3b0m3n|Farrow)"
 
 # (key, value regex) — required exactly once each in the trailer block
 REQUIRED = [
