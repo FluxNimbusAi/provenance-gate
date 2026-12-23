@@ -16,6 +16,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 import schema  # noqa: E402
+import provgate  # noqa: E402
 
 GOOD = """feat(x): widget
 
@@ -228,6 +229,161 @@ class LintEndToEnd(unittest.TestCase):
                             "check-message", "-F", mf], capture_output=True, text=True)
         self.assertEqual(p.returncode, 1)
         self.assertIn("missing Swarm-Card", p.stderr)
+
+
+class LineageDigests(unittest.TestCase):
+    """Canonical AST digests: comment-only / rename-only / docstring-only edits
+    collapse (isomorphic); logic changes diverge."""
+
+    def test_py_comment_only_isomorphic(self):
+        a = "def compute(x):\n    return x + 1\n"
+        b = "# a comment\n\ndef compute(x):\n    return x + 1\n"
+        self.assertEqual(provgate._py_canon_digest(a), provgate._py_canon_digest(b))
+
+    def test_py_rename_only_isomorphic(self):
+        a = "def compute(x):\n    return x + 1\n"
+        b = "def calc(z):\n    return z + 1\n"
+        self.assertEqual(provgate._py_canon_digest(a), provgate._py_canon_digest(b))
+
+    def test_py_docstring_only_isomorphic(self):
+        a = "def foo(x):\n    return x + 1\n"
+        b = "def foo(x):\n    'docstring here'\n    return x + 1\n"
+        self.assertEqual(provgate._py_canon_digest(a), provgate._py_canon_digest(b))
+
+    def test_py_logic_change_diverges(self):
+        a = "def foo(x):\n    return x + 1\n"
+        b = "def foo(x):\n    return x + 2\n"
+        self.assertNotEqual(provgate._py_canon_digest(a), provgate._py_canon_digest(b))
+
+    def test_py_syntax_error_returns_none(self):
+        self.assertIsNone(provgate._py_canon_digest("def (:\n"))
+
+    def test_js_comment_only_isomorphic(self):
+        a = "function foo(x) {\n  return x + 1;\n}\n"
+        b = "// header\nfunction foo(x) {\n  return x + 1;\n}\n"
+        self.assertEqual(provgate._js_canon_digest(a), provgate._js_canon_digest(b))
+
+    def test_js_block_comment_isomorphic(self):
+        a = "function foo(x) {\n  return x + 1;\n}\n"
+        b = "/* block */\nfunction foo(x) {\n  return x + 1;\n}\n"
+        self.assertEqual(provgate._js_canon_digest(a), provgate._js_canon_digest(b))
+
+    def test_js_rename_only_isomorphic(self):
+        a = "function foo(x) {\n  return x + 1;\n}\n"
+        b = "function bar(z) {\n  return z + 1;\n}\n"
+        self.assertEqual(provgate._js_canon_digest(a), provgate._js_canon_digest(b))
+
+    def test_js_logic_change_diverges(self):
+        a = "function foo(x) {\n  return x + 1;\n}\n"
+        b = "function foo(x) {\n  return x + 2;\n}\n"
+        self.assertNotEqual(provgate._js_canon_digest(a), provgate._js_canon_digest(b))
+
+    def test_ast_digest_dispatch(self):
+        self.assertIsNotNone(provgate.ast_digest_for("a.py", "x = 1\n"))
+        self.assertIsNotNone(provgate.ast_digest_for("a.mjs", "const x = 1;\n"))
+        self.assertIsNotNone(provgate.ast_digest_for("a.ts", "const x = 1;\n"))
+        self.assertIsNone(provgate.ast_digest_for("a.txt", "hello\n"))
+        self.assertIsNone(provgate.ast_digest_for("a.py", None))
+
+
+def _trailer_msg(card, executed, adjudicated, receipt):
+    return (f"feat(x): wave commit\n\nSwarm-Card: {card}\nExecuted-By: {executed}\n"
+            f"Adjudicated-By: {adjudicated}\nReceipt-SHA256: {receipt}\n")
+
+
+class LineageEndToEnd(unittest.TestCase):
+    """Full `provgate.py lineage` on a planted temp repo: isomorphic_noop flags,
+    0 bp isomorphic/self-citation edges, 1500 bp 1-hop and 300 bp 2-hop edges."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="provgate-lineage-")
+        cls.repo = os.path.join(cls.tmp, "repo")
+        os.makedirs(cls.repo)
+
+        def g(*a):
+            subprocess.run(["git", *a], cwd=cls.repo, check=True,
+                           capture_output=True, text=True)
+
+        g("init", "-q", "-b", "main")
+        g("config", "user.name", "Nimbus")
+        g("config", "user.email", "nimbus@swarm")
+
+        wpath = os.path.join(cls.repo, "widget.py")
+        # c1: Flux lands real code
+        open(wpath, "w").write("def compute(x):\n    return x + 1\n")
+        g("add", "widget.py")
+        g("commit", "-q", "-m", _trailer_msg("t_c0000001", "Flux", "Nimbus", "a" * 64),
+          "--date=2026-11-17T12:00:00")
+        # c2: Nimbus comment-only edit -> isomorphic_noop
+        open(wpath, "w").write("# comment only\n\ndef compute(x):\n    return x + 1\n")
+        g("add", "widget.py")
+        g("commit", "-q", "-m", _trailer_msg("t_c0000002", "Nimbus", "pending", "b" * 64),
+          "--date=2026-11-17T13:00:00")
+        # c3: Harley real logic change (x+1 -> x+2), not isomorphic
+        open(wpath, "w").write("# comment only\n\ndef compute(x):\n    return x + 2\n")
+        g("add", "widget.py")
+        g("commit", "-q", "-m", _trailer_msg("t_c0000003", "Harley", "pending", "c" * 64),
+          "--date=2026-11-17T14:00:00")
+        # c4: Harley self-citation logic change (x+2 -> x+3)
+        open(wpath, "w").write("# comment only\n\ndef compute(x):\n    return x + 3\n")
+        g("add", "widget.py")
+        g("commit", "-q", "-m", _trailer_msg("t_c0000004", "Harley", "pending", "d" * 64),
+          "--date=2026-11-17T15:00:00")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def _lineage(self):
+        return subprocess.run(
+            [sys.executable, os.path.join(ROOT, "provgate.py"), "lineage",
+             self.repo, "--json"], capture_output=True, text=True)
+
+    def test_lineage_nodes_and_isomorphic(self):
+        p = self._lineage()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        import json
+        rep = json.loads(p.stdout)
+        self.assertEqual(rep["schema"], "provgate-lineage/v1")
+        nodes = rep["nodes"]
+        self.assertEqual(len(nodes), 4)
+        self.assertFalse(nodes[0]["isomorphic_noop"])   # real code landing
+        self.assertTrue(nodes[1]["isomorphic_noop"])    # comment-only
+        self.assertFalse(nodes[2]["isomorphic_noop"])   # logic change
+        self.assertFalse(nodes[3]["isomorphic_noop"])   # logic change
+        self.assertEqual(nodes[0]["sponsor"], "Flux")
+        self.assertEqual(nodes[1]["sponsor"], "Nimbus")
+
+    def test_lineage_edge_bp_weights(self):
+        p = self._lineage()
+        import json
+        rep = json.loads(p.stdout)
+        nodes = rep["nodes"]
+        edges = rep["edges"]
+
+        def edge(to_idx, hop):
+            return [e for e in edges
+                    if e["to"] == nodes[to_idx]["sha"] and e["hop"] == hop][0]
+
+        # c1->c2 (Flux->Nimbus, isomorphic) => 0 bp
+        e = edge(1, 1)
+        self.assertTrue(e["isomorphic"])
+        self.assertEqual(e["bp"], 0)
+        # c2->c3 (Nimbus->Harley, not isomorphic, diff sponsor) => 1500 bp 1-hop
+        e = edge(2, 1)
+        self.assertFalse(e["isomorphic"])
+        self.assertFalse(e["self_citation"])
+        self.assertEqual(e["bp"], 1500)
+        # c1->c3 (Flux->Harley, 2-hop, diff sponsor, not isomorphic) => 300 bp
+        e = edge(2, 2)
+        self.assertEqual(e["bp"], 300)
+        # c3->c4 (Harley->Harley, self-citation) => 0 bp 1-hop
+        e = edge(3, 1)
+        self.assertTrue(e["self_citation"])
+        self.assertEqual(e["bp"], 0)
+        # totals
+        self.assertEqual(rep["totals"]["isomorphic_noops"], 1)
 
 
 if __name__ == "__main__":

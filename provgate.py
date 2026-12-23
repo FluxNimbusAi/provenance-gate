@@ -2,6 +2,7 @@
 
   python provgate.py lint [repo] [--range A..B] [--max N] [--json]
   python provgate.py residue [repo]
+  python provgate.py lineage [repo] [--range A..B] [--json]  (CEO-3F v5.4 AST DAG)
   python provgate.py check-message -F <file>      (commit-msg hook mode)
 
 Trailer parsing uses `git interpret-trailers --parse` (canonical); schema and
@@ -9,8 +10,11 @@ residue rules live in schema.py (shared with glassbox_sweep.py).
 Exit codes: 0 clean, 1 violations found, 2 usage/environment error.
 """
 import argparse
+import ast
+import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -168,6 +172,231 @@ def cmd_check_message(path):
     return 0
 
 
+# ---------------- lineage (CEO-3F v5.4 AST DAG extractor) ----------------
+#
+# `provgate.py lineage` walks a commit range, parses each squash commit's
+# provenance trailers, computes per-changed-file sha256 plus canonical AST
+# digests, flags comment-only / rename-only isomorphic edits (isomorphic_noop,
+# 0 bp lineage transfer), and emits a deterministic SUPERSEDED_CLEAN DAG of
+# lineage edges (1500 bp 1-hop / 300 bp 2-hop; 0 bp on same-sponsor
+# self-citation). PC bus is origin/sight:guru_comms/<agent>/MAILBOX.md, never
+# a local kanban.db.
+
+LINEAGE_SCHEMA = "provgate-lineage/v1"
+BP_1HOP = 1500
+BP_2HOP = 300
+
+_JS_KEYWORDS = frozenset({
+    "const", "let", "var", "function", "return", "if", "else", "for", "while",
+    "do", "switch", "case", "break", "continue", "new", "class", "extends",
+    "super", "this", "typeof", "instanceof", "in", "of", "import", "export",
+    "from", "as", "async", "await", "yield", "try", "catch", "finally", "throw",
+    "delete", "void", "null", "undefined", "true", "false", "default",
+})
+
+
+def raw_sha256(content):
+    """sha256 of LF-normalized file content (None passthrough)."""
+    if content is None:
+        return None
+    data = content.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
+    return hashlib.sha256(data).hexdigest()
+
+
+def _py_canon_digest(source):
+    """Canonical Python AST digest.
+
+    Docstrings stripped, comments dropped by ast.parse, and every identifier
+    normalized to a first-appearance token so comment-only or rename-only
+    isomorphic edits collapse to the same digest. Returns hex or None on
+    SyntaxError.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    # Strip module/class/function/async-func docstrings (first stmt string const).
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            b = getattr(node, "body", None)
+            if (b and isinstance(b[0], ast.Expr) and isinstance(b[0].value, ast.Constant)
+                    and isinstance(b[0].value.value, str)):
+                node.body = b[1:]
+    # Normalize identifiers by first appearance (deterministic BFS order).
+    id_map = {}
+
+    def cid(name):
+        if name not in id_map:
+            id_map[name] = "I%d" % len(id_map)
+        return id_map[name]
+
+    for node in ast.walk(tree):
+        for f in ("id", "arg", "attr", "name", "asname"):
+            v = getattr(node, f, None)
+            if isinstance(v, str):
+                setattr(node, f, cid(v))
+        names = getattr(node, "names", None)
+        if isinstance(names, list):
+            setattr(node, "names", [cid(n) if isinstance(n, str) else n for n in names])
+    return hashlib.sha256(ast.dump(tree).encode("utf-8")).hexdigest()
+
+
+def _js_canon_digest(source):
+    """Canonical JS/TS structural-token digest.
+
+    Block/line comments and whitespace normalized away; non-keyword identifiers
+    normalized by first appearance so comment-only or rename-only edits collapse
+    to the same digest.
+    """
+    s = re.sub(r"/\*.*?\*/", " ", source, flags=re.DOTALL)
+    s = re.sub(r"//[^\n]*", " ", s)
+    tokens = re.findall(
+        r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|`(?:\\.|[^`\\])*`"
+        r"|\b\d+(?:\.\d+)?\b"
+        r"|[A-Za-z_$][A-Za-z0-9_$]*"
+        r"|[{}()\[\];,.<>=+\-*/%!?&|^~:]",
+        s,
+    )
+    id_map = {}
+
+    def cid(name):
+        if name not in id_map:
+            id_map[name] = "I%d" % len(id_map)
+        return id_map[name]
+
+    out = []
+    for t in tokens:
+        if re.match(r"^[A-Za-z_$][A-Za-z0-9_$]*$", t):
+            out.append(t if t in _JS_KEYWORDS else cid(t))
+        else:
+            out.append(t)
+    return hashlib.sha256(" ".join(out).encode("utf-8")).hexdigest()
+
+
+def ast_digest_for(path, content):
+    """Dispatch the canonical AST digest by file extension (None for other types)."""
+    if content is None:
+        return None
+    low = (path or "").lower()
+    if low.endswith(".py"):
+        return _py_canon_digest(content)
+    if low.endswith((".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx")):
+        return _js_canon_digest(content)
+    return None
+
+
+def _sponsor_of(pairs):
+    """Normalize an Executed-By trailer value to its leading roster token."""
+    d = dict(pairs)
+    v = (d.get("Executed-By") or "").strip()
+    m = re.match(r"[A-Za-z0-9_-]+", v)
+    return m.group(0) if m else v
+
+
+def _file_at(repo, rev, path):
+    """Return file content at rev:path, or None when the path is absent."""
+    rc, out, _ = run(["git", "-C", repo, "show", f"{rev}:{path}"])
+    if rc != 0:
+        return None
+    return out
+
+
+def _changed_files(repo, commit, parent):
+    """File paths changed between parent and commit (empty for a root commit's tree)."""
+    if parent:
+        rc, out, _ = run(["git", "-C", repo, "diff", "--name-only", f"{parent}..{commit}"])
+    else:
+        rc, out, _ = run(["git", "-C", repo, "show", "--name-only", "--pretty=format:", commit])
+    if rc != 0:
+        return []
+    return [p for p in out.splitlines() if p.strip()]
+
+
+def cmd_lineage(repo, rev_range, as_json):
+    repo = os.path.abspath(repo)
+    if not os.path.isdir(os.path.join(repo, ".git")) and \
+       subprocess.run(["git", "-C", repo, "rev-parse", "--git-dir"],
+                      capture_output=True).returncode != 0:
+        print(f"not a git repo: {repo}", file=sys.stderr)
+        return 2
+    commits = list(reversed(load_commits(repo, rev_range, 200)))  # oldest-first
+    nodes, by_sha = [], {}
+    for c in commits:
+        pairs = interpret_trailers(repo, c["msg"])
+        d = dict(pairs)
+        status, _reasons = schema.check_trailers(pairs)
+        sponsor = _sponsor_of(pairs)
+        parents = [p for p in c["parents"].split() if p]
+        parent = parents[0] if parents else None
+        files = []
+        for path in _changed_files(repo, c["full"], parent):
+            cur = _file_at(repo, c["full"], path)
+            prev = _file_at(repo, parent, path) if parent else None
+            cur_sha, prev_sha = raw_sha256(cur), raw_sha256(prev)
+            cur_ast, prev_ast = ast_digest_for(path, cur), ast_digest_for(path, prev)
+            iso = bool(cur_sha and prev_sha and cur_sha != prev_sha
+                       and cur_ast is not None and prev_ast is not None
+                       and cur_ast == prev_ast)
+            files.append({"path": path, "sha256": cur_sha, "ast_digest": cur_ast,
+                          "isomorphic_noop": iso})
+        node = {
+            "sha": c["full"], "short": c["short"], "subject": c["subject"],
+            "sponsor": sponsor, "card": d.get("Swarm-Card"),
+            "adjudicated_by": d.get("Adjudicated-By"),
+            "receipt_sha256": d.get("Receipt-SHA256"),
+            "conformant": status == "conformant", "parent": parent, "files": files,
+            "isomorphic_noop": bool(files) and all(f["isomorphic_noop"] for f in files),
+        }
+        nodes.append(node)
+        by_sha[c["full"]] = node
+
+    edges = []
+    for node in nodes:
+        parent_sha = node["parent"]
+        if not parent_sha or parent_sha not in by_sha:
+            continue
+        parent_node = by_sha[parent_sha]
+        self_cit = parent_node["sponsor"] == node["sponsor"]
+        bp = 0 if (node["isomorphic_noop"] or self_cit) else BP_1HOP
+        state = "SUPERSEDED_CLEAN" if node["conformant"] else "SUPERSEDED"
+        edges.append({"from": parent_sha, "to": node["sha"], "hop": 1, "bp": bp,
+                      "self_citation": self_cit, "isomorphic": node["isomorphic_noop"],
+                      "clean": node["conformant"], "state": state})
+        gp_sha = parent_node["parent"]
+        if gp_sha and gp_sha in by_sha:
+            gp = by_sha[gp_sha]
+            self_cit2 = gp["sponsor"] == node["sponsor"]
+            bp2 = 0 if (node["isomorphic_noop"] or self_cit2) else BP_2HOP
+            edges.append({"from": gp_sha, "to": node["sha"], "hop": 2, "bp": bp2,
+                          "self_citation": self_cit2, "isomorphic": node["isomorphic_noop"],
+                          "clean": node["conformant"], "state": state})
+
+    totals = {
+        "bp_1hop": sum(e["bp"] for e in edges if e["hop"] == 1),
+        "bp_2hop": sum(e["bp"] for e in edges if e["hop"] == 2),
+        "isomorphic_noops": sum(1 for n in nodes if n["isomorphic_noop"]),
+        "nodes": len(nodes), "edges": len(edges),
+    }
+    report = {"schema": LINEAGE_SCHEMA, "repo": repo, "range": rev_range,
+              "nodes": nodes, "edges": edges, "totals": totals}
+    if as_json:
+        print(json.dumps(report, indent=1))
+    else:
+        for n in nodes:
+            flag = " [ISOMORPHIC_NOOP]" if n["isomorphic_noop"] else ""
+            conf = "ok" if n["conformant"] else "NONCONFORMANT"
+            print(f"{n['short']} {n['sponsor']:<12} {conf:<13} files={len(n['files'])}"
+                  f"{flag}  {n['subject'][:50]}")
+        for e in edges:
+            tags = ("SELF-CIT " if e["self_citation"] else "") + ("ISO " if e["isomorphic"] else "")
+            print(f"edge {e['from'][:8]} -> {e['to'][:8]} hop={e['hop']} bp={e['bp']} "
+                  f"{tags}{e['state']}")
+        print(f"lineage: nodes={totals['nodes']} edges={totals['edges']} "
+              f"bp_1hop={totals['bp_1hop']} bp_2hop={totals['bp_2hop']} "
+              f"isomorphic_noops={totals['isomorphic_noops']}")
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -182,11 +411,17 @@ def main(argv=None):
     rp.add_argument("--json", action="store_true")
     cp = sub.add_parser("check-message")
     cp.add_argument("-F", "--file", default="-")
+    gp = sub.add_parser("lineage")
+    gp.add_argument("repo", nargs="?", default=".")
+    gp.add_argument("--range", dest="rev_range", default=None, help="e.g. origin/main..HEAD")
+    gp.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     if a.cmd == "lint":
         return cmd_lint(a.repo, a.rev_range, a.max, a.json, a.since)
     if a.cmd == "residue":
         return cmd_residue(a.repo, a.json)
+    if a.cmd == "lineage":
+        return cmd_lineage(a.repo, a.rev_range, a.json)
     return cmd_check_message(a.file)
 
 
