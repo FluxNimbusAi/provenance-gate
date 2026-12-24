@@ -241,6 +241,289 @@ def _py_canon_digest(source):
     return hashlib.sha256(ast.dump(tree).encode("utf-8")).hexdigest()
 
 
+# ---------------- symbol-level AST survival (Wave DM-5 / T15) ----------------
+
+def _strip_docstring(node):
+    """Remove leading docstring from a function/class body if present."""
+    b = getattr(node, "body", None)
+    if (b and len(b) > 0 and isinstance(b[0], ast.Expr)
+            and isinstance(b[0].value, ast.Constant)
+            and isinstance(b[0].value.value, str)):
+        node.body = b[1:]
+
+
+def _unwrap_trivial_shells(body):
+    """Unwrap trivial control-flow shells from a statement list.
+
+    - if True: <body>  (no else/elif) -> splice body
+    - try: <body> finally: pass       -> splice body (no handlers/else)
+    Returns flattened statement list.
+    """
+    out = []
+    for stmt in body:
+        if isinstance(stmt, ast.If):
+            test = stmt.test
+            is_true_const = (isinstance(test, ast.Constant) and test.value is True)
+            has_else = bool(stmt.orelse)
+            has_elif = any(isinstance(s, ast.If) for s in stmt.orelse)
+            if is_true_const and not has_else and not has_elif:
+                out.extend(_unwrap_trivial_shells(stmt.body))
+                continue
+        if isinstance(stmt, ast.Try):
+            has_handlers = bool(stmt.handlers)
+            has_else = bool(stmt.orelse)
+            has_finally = bool(stmt.finalbody)
+            finally_is_pass = (len(stmt.finalbody) == 1
+                               and isinstance(stmt.finalbody[0], ast.Pass))
+            if not has_handlers and not has_else and has_finally and finally_is_pass:
+                out.extend(_unwrap_trivial_shells(stmt.body))
+                continue
+        out.append(stmt)
+    return out
+
+
+def _inline_private_helpers(node, module_symbols, visited=None):
+    """Inline 1-hop parameter-order-preserving private _helper delegates.
+
+    If a function body is a single Return/Expr calling a private _helper
+    defined in the same module, replace the call with the helper's body
+    (substituting parameters positionally). Uses a visited set to prevent
+    cycles. Returns the node (mutated in place).
+    """
+    if visited is None:
+        visited = set()
+    node_id = id(node)
+    if node_id in visited:
+        return node
+    visited.add(node_id)
+
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return node
+
+    _strip_docstring(node)
+    node.body = _unwrap_trivial_shells(node.body)
+
+    # Check for single-call delegate pattern
+    if len(node.body) == 1:
+        stmt = node.body[0]
+        call_node = None
+        if isinstance(stmt, ast.Return) and isinstance(stmt.value, ast.Call):
+            call_node = stmt.value
+        elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            call_node = stmt.value
+
+        if call_node and isinstance(call_node.func, ast.Name):
+            func_name = call_node.func.id
+            if func_name.startswith("_") and func_name in module_symbols:
+                helper = module_symbols[func_name]
+                if isinstance(helper, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    # Map positional args from call to helper params
+                    helper_params = [a.arg for a in helper.args.args
+                                     if a.arg != "self"]
+                    call_args = call_node.args
+                    if len(call_args) == len(helper_params):
+                        # Build substitution: param_name -> call_arg node
+                        subst = {}
+                        for hp, ca in zip(helper_params, call_args):
+                            subst[hp] = ca
+                        # Inline helper body with substitutions
+                        _strip_docstring(helper)
+                        helper_body = _unwrap_trivial_shells(helper.body)
+                        # Deep-copy and substitute
+                        new_body = []
+                        for hstmt in helper_body:
+                            substituted = _substitute_params(hstmt, subst)
+                            new_body.append(substituted)
+                        node.body = new_body
+    return node
+
+
+def _substitute_params(node, subst):
+    """Recursively substitute parameter references in an AST node."""
+    for field, value in ast.iter_fields(node):
+        if isinstance(value, list):
+            new_list = []
+            for item in value:
+                if isinstance(item, ast.Name) and item.id in subst:
+                    new_list.append(subst[item.id])
+                elif isinstance(item, ast.AST):
+                    new_list.append(_substitute_params(item, subst))
+                else:
+                    new_list.append(item)
+            setattr(node, field, new_list)
+        elif isinstance(value, ast.Name) and value.id in subst:
+            setattr(node, field, subst[value.id])
+        elif isinstance(value, ast.AST):
+            setattr(node, field, _substitute_params(value, subst))
+    return node
+
+
+def extract_py_symbol_sigs(source):
+    """Extract exported symbol signatures from Python source.
+
+    Returns dict mapping symbol_name -> {
+        'node': FunctionDef/AsyncFunctionDef/ClassDef AST node,
+        'struct_digest': sha256 of canonical structural form,
+        'subtree_digests': Counter of canonical subtree digests
+                          over Return/Assign/If/BinOp/Compare nodes,
+    }
+
+    Only indexes non-underscore-prefixed top-level symbols.
+    Strips docstrings, type annotations, unwraps trivial shells,
+    inlines 1-hop private helpers, and BFS alpha-normalizes locals.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return {}
+
+    # First pass: collect all top-level function/class defs (including private)
+    module_symbols = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            module_symbols[node.name] = node
+
+    results = {}
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if node.name.startswith("_"):
+            continue
+
+        # Deep-copy the node to avoid mutating the original tree
+        import copy
+        work_node = copy.deepcopy(node)
+
+        # Strip docstring and unwrap trivial shells
+        _strip_docstring(work_node)
+        work_node.body = _unwrap_trivial_shells(work_node.body)
+
+        # Strip type annotations from function args and return
+        if isinstance(work_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for arg in work_node.args.args:
+                arg.annotation = None
+            work_node.returns = None
+
+        # Inline 1-hop private helpers
+        _inline_private_helpers(work_node, module_symbols)
+
+        # BFS alpha-normalize local identifiers (preserve constants/operators)
+        id_map = {}
+        for child in ast.walk(work_node):
+            for f in ("id", "arg", "attr", "name", "asname"):
+                v = getattr(child, f, None)
+                if isinstance(v, str):
+                    if v not in id_map:
+                        id_map[v] = "V%d" % len(id_map)
+                    setattr(child, f, id_map[v])
+            names = getattr(child, "names", None)
+            if isinstance(names, list):
+                setattr(child, "names",
+                        [id_map.get(n, n) if isinstance(n, str) else n for n in names])
+
+        # Compute structural digest
+        struct_digest = hashlib.sha256(
+            ast.dump(work_node).encode("utf-8")).hexdigest()
+
+        # Collect subtree digests over key node types
+        subtree_counter = {}
+        for child in ast.walk(work_node):
+            if isinstance(child, (ast.Return, ast.Assign, ast.If,
+                                  ast.BinOp, ast.Compare)):
+                sub_digest = hashlib.sha256(
+                    ast.dump(child).encode("utf-8")).hexdigest()
+                subtree_counter[sub_digest] = subtree_counter.get(sub_digest, 0) + 1
+
+        results[node.name] = {
+            "node": work_node,
+            "struct_digest": struct_digest,
+            "subtree_digests": subtree_counter,
+        }
+
+    return results
+
+
+def compute_symbol_survival_bps(old_source, new_source):
+    """Compute symbol survival basis points between two Python sources.
+
+    Returns (sigma_bps, novelty_bps, wrapper_noop) where:
+      sigma_bps: 10000 if exact struct digest match for all shared symbols;
+                 else max(floor(10000 * containment)) if >= 6000; else 0.
+      novelty_bps: 10000 - sigma_bps
+      wrapper_noop: True when sigma_bps >= 6000 on non-identical raw sha.
+
+    Containment = fraction of old symbol subtree digests found in new symbols.
+    """
+    from collections import Counter
+
+    old_sigs = extract_py_symbol_sigs(old_source)
+    new_sigs = extract_py_symbol_sigs(new_source)
+
+    if not old_sigs and not new_sigs:
+        return 10000, 0, False
+    if not old_sigs:
+        return 0, 10000, False
+    if not new_sigs:
+        return 0, 10000, False
+
+    # Check exact structural match for all shared symbols
+    shared = set(old_sigs.keys()) & set(new_sigs.keys())
+    if not shared:
+        return 0, 10000, False
+
+    exact_match = all(
+        old_sigs[s]["struct_digest"] == new_sigs[s]["struct_digest"]
+        for s in shared
+    )
+
+    # Check raw source identity
+    old_raw = hashlib.sha256(old_source.encode("utf-8")).hexdigest()
+    new_raw = hashlib.sha256(new_source.encode("utf-8")).hexdigest()
+    raw_identical = (old_raw == new_raw)
+
+    if exact_match:
+        sigma_bps = 10000
+        novelty_bps = 0
+        # Wrapper noop: high survival on non-identical raw source
+        wrapper_noop = not raw_identical
+        return sigma_bps, novelty_bps, wrapper_noop
+
+    # Compute containment: fraction of old subtree digests present in new
+    all_old_subtrees = Counter()
+    for sig in old_sigs.values():
+        for d, count in sig["subtree_digests"].items():
+            all_old_subtrees[d] += count
+
+    all_new_subtrees = set()
+    for sig in new_sigs.values():
+        all_new_subtrees.update(sig["subtree_digests"].keys())
+
+    if not all_old_subtrees:
+        # No subtrees to compare; fall back to struct digest match ratio
+        matched = sum(1 for s in shared
+                      if old_sigs[s]["struct_digest"] == new_sigs[s]["struct_digest"])
+        containment = matched / len(shared) if shared else 0.0
+    else:
+        found = sum(count for d, count in all_old_subtrees.items()
+                    if d in all_new_subtrees)
+        total = sum(all_old_subtrees.values())
+        containment = found / total if total > 0 else 0.0
+
+    sigma_bps = int(10000 * containment)
+    if sigma_bps >= 6000:
+        # Keep as-is (floor already applied by int())
+        pass
+    else:
+        sigma_bps = 0
+
+    novelty_bps = 10000 - sigma_bps
+
+    # Wrapper noop: high survival on non-identical raw source
+    wrapper_noop = (sigma_bps >= 6000) and (not raw_identical)
+
+    return sigma_bps, novelty_bps, wrapper_noop
+
+
 def _js_canon_digest(source):
     """Canonical JS/TS structural-token digest.
 
@@ -337,8 +620,15 @@ def cmd_lineage(repo, rev_range, as_json):
             iso = bool(cur_sha and prev_sha and cur_sha != prev_sha
                        and cur_ast is not None and prev_ast is not None
                        and cur_ast == prev_ast)
-            files.append({"path": path, "sha256": cur_sha, "ast_digest": cur_ast,
-                          "isomorphic_noop": iso})
+            file_entry = {"path": path, "sha256": cur_sha, "ast_digest": cur_ast,
+                          "isomorphic_noop": iso}
+            # Symbol-level AST survival for .py files
+            if path.endswith(".py") and cur is not None and prev is not None:
+                sigma_bps, novelty_bps, wrapper_noop = compute_symbol_survival_bps(prev, cur)
+                file_entry["symbol_survival_bps"] = sigma_bps
+                file_entry["novelty_bps"] = novelty_bps
+                file_entry["wrapper_noop"] = wrapper_noop
+            files.append(file_entry)
         node = {
             "sha": c["full"], "short": c["short"], "subject": c["subject"],
             "sponsor": sponsor, "card": d.get("Swarm-Card"),
