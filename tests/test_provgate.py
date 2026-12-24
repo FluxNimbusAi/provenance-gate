@@ -533,5 +533,68 @@ def public(y):
         self.assertIsInstance(wrapper_noop, bool)
 
 
+class AntiTruncationShrink(unittest.TestCase):
+    """Wave DM-11: truncation marker + >15% shrink gate (CSO Guard 1)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        subprocess.run(["git", "init", "-q", self.tmp], check=True)
+        # Large baseline file (>1024 bytes, .md gated ext) so shrink gate applies.
+        self.big = ("lorem ipsum dolor sit amet " * 80) + "\n"
+        with open(os.path.join(self.tmp, "doc.md"), "w", encoding="utf-8") as f:
+            f.write(self.big)
+        subprocess.run(["git", "-C", self.tmp, "add", "doc.md"], check=True)
+        subprocess.run(["git", "-C", self.tmp, "commit", "-qm", "base"], check=True)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _commit_with(self, content, msg):
+        with open(os.path.join(self.tmp, "doc.md"), "w", encoding="utf-8") as f:
+            f.write(content)
+        subprocess.run(["git", "-C", self.tmp, "add", "doc.md"], check=True)
+        env = dict(os.environ, GIT_AUTHOR_NAME="T", GIT_AUTHOR_EMAIL="t@x",
+                   GIT_COMMITTER_NAME="T", GIT_COMMITTER_EMAIL="t@x")
+        subprocess.run(["git", "-C", self.tmp, "commit", "-qm", msg], check=True, env=env)
+        rc, sha, _ = subprocess.run(
+            ["git", "-C", self.tmp, "rev-parse", "HEAD"],
+            capture_output=True, text=True).returncode, None, None
+        p = subprocess.run(["git", "-C", self.tmp, "rev-parse", "HEAD"],
+                           capture_output=True, text=True)
+        return p.stdout.strip()
+
+    def test_truncation_marker_rejected_even_with_exempt(self):
+        marker = "[" + "trunc" + "ated]"  # dynamic so self-scan passes
+        sha = self._commit_with(
+            self.big + "\nline\n" + marker + "\n",
+            "feat: add marker\n\nProvenance-Exempt: test\n")
+        pairs = [("Provenance-Exempt", "test")]
+        vs = schema.check_truncation_and_shrink(self.tmp, sha, pairs)
+        self.assertTrue(any(v["type"] == "truncation_marker" for v in vs))
+
+    def test_shrink_gt_15pct_rejected_without_trailer(self):
+        small = self.big[:400]  # >85% shrink from ~2560 bytes
+        sha = self._commit_with(small, "docs: trim\n")
+        vs = schema.check_truncation_and_shrink(self.tmp, sha, [])
+        self.assertTrue(any(v["type"] == "unexpected_byte_collapse_gt_15pct" for v in vs))
+
+    def test_shrink_allowed_with_adjudicated_trailer(self):
+        small = self.big[:400]
+        msg = ("docs: trim\n\nSize-Shrink-Allow: doc.md (intentional cleanup)\n"
+               "Executed-By: Flux\nAdjudicated-By: Nimbus\n")
+        sha = self._commit_with(small, msg)
+        pairs = schema.parse_trailer_block(msg)
+        vs = schema.check_truncation_and_shrink(self.tmp, sha, pairs)
+        self.assertFalse(any(v["type"] == "unexpected_byte_collapse_gt_15pct" for v in vs))
+
+    def test_self_scan_clean(self):
+        """schema.py + provgate.py sources contain no contiguous truncation marker."""
+        marker = "[" + "trunc" + "ated]"
+        for fname in ("schema.py", "provgate.py"):
+            with open(os.path.join(ROOT, fname), encoding="utf-8") as f:
+                src = f.read()
+            self.assertNotIn(marker, src)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

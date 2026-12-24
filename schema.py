@@ -7,7 +7,9 @@ Single source of truth for both enforcement layers:
 tests/test_provgate.py cross-checks the two parsers on fixtures, so the
 mirror cannot silently drift from git's own trailer semantics.
 """
+import os
 import re
+import subprocess
 
 SCHEMA_VERSION = "2026-11-17.v1"
 CUTOFF_UTC = "2026-11-17T00:00:00Z"
@@ -24,6 +26,17 @@ REQUIRED = [
     ("Receipt-SHA256", re.compile(r"^[0-9a-f]{64}$")),
 ]
 EXEMPT_KEY = "Provenance-Exempt"
+SIZE_SHRINK_ALLOW_KEY = "Size-Shrink-Allow"
+
+# Truncation marker detection (Wave DM-11) — constructed dynamically to avoid self-scan
+TRUNCATION_MARKERS = [
+    "[" + "trunc" + "ated]",           # literal marker, assembled at runtime
+    r"\[\.\.\.+\d+\s+lines?\]",       # regex: [...+N lines]
+    r"\.{3}\s*\(" + "tru" + "ncated" + r"\)",  # ellipsis-paren marker pattern
+]
+
+# Files eligible for >15% shrink gate (CSO Guard 1)
+SHRINK_GATE_EXTS = {".html", ".json", ".md", ".js", ".mjs"}
 
 _TRAILER_LINE = re.compile(r"^([A-Za-z0-9-]+):[ \t]*([^\n]*)$")
 
@@ -162,3 +175,216 @@ def residue_hit(path):
         if s in RESIDUE_SEGMENTS:
             return f"{s}/"
     return None
+
+
+# ---------------- Wave DM-11: truncation & shrink gate (CSO Guard 1) ----------------
+
+SHRINK_GATE_EXTS = {".html", ".json", ".md", ".js", ".mjs"}
+
+
+def _run(args, cwd=None):
+    """Subprocess helper (schema.py is standalone; provgate.run lives in the CLI layer)."""
+    p = subprocess.run(args, cwd=cwd, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    return p.returncode, (p.stdout or ""), (p.stderr or "")
+
+
+def run(args, cwd=None):
+    """Alias so schema.check_truncation_and_shrink can call run() directly."""
+    return _run(args, cwd=cwd)
+
+
+def _file_at(repo, rev, path):
+    """Return file content at rev:path, or None when the path is absent."""
+    rc, out, _ = _run(["git", "-C", repo, "show", f"{rev}:{path}"])
+    if rc != 0:
+        return None
+    return out
+
+
+def _truncation_patterns():
+    """Truncation marker regexes, assembled at runtime so no literal marker
+    ever appears as a contiguous string in this source (self-scan safe)."""
+    return [
+        re.compile(r"\[" + "tru" + "ncated" + r"\]"),                 # bracketed literal
+        re.compile(r"\[\s*\.\.\.\s*\+\d+\s+lines?\s*\]"),            # [...+N lines]
+        re.compile(r"\.{3}\s*\(\s*" + "tru" + "ncated" + r"\s*\)"),  # ellipsis-paren literal
+    ]
+
+
+_TRUNCATION_RES = None
+
+
+def _truncation_res():
+    global _TRUNCATION_RES
+    if _TRUNCATION_RES is None:
+        _TRUNCATION_RES = _truncation_patterns()
+    return _TRUNCATION_RES
+
+
+def _diff_files(repo, rev_args):
+    """Return {rel_path: (old_content_or_None, new_content_or_None)} for a diff.
+
+    rev_args: list of git-diff revision args (e.g. ["A", "B"] or ["--cached"]).
+    Uses `git diff --no-color -U0` so added lines are plain text.
+    """
+    rc, out, _ = run(["git", "-C", repo, "diff", "--no-color", "-U0", *rev_args])
+    if rc != 0:
+        return {}
+
+    files = {}
+    cur_old = cur_new = None
+    for ln in out.splitlines():
+        if ln.startswith("diff --git "):
+            m = re.match(r"^diff --git a/(.*?) b/(.*)$", ln)
+            cur_old = cur_new = None
+            if m:
+                cur_new = m.group(2)
+                files.setdefault(cur_new, [None, None])
+        elif ln.startswith("--- ") and cur_new in files:
+            p = ln[4:].split("\t")[0].strip()
+            if p != "/dev/null" and p.startswith("a/"):
+                files[cur_new][0] = _file_at(repo, rev_args[0], p[2:]) \
+                    if len(rev_args) >= 2 else None
+        elif ln.startswith("+++ ") and cur_new in files:
+            p = ln[4:].split("\t")[0].strip()
+            if p != "/dev/null" and p.startswith("b/"):
+                rev = rev_args[-1] if len(rev_args) >= 2 else None
+                files[cur_new][1] = _file_at(repo, rev, p[2:]) if rev else ""
+
+    # For --cached: old side comes from HEAD, new side from the index.
+    if "--cached" in rev_args:
+        for path, (old, new) in list(files.items()):
+            files[path][0] = _file_at(repo, "HEAD", path)
+            rc2, idx_out, _ = run(["git", "-C", repo, "show", f":{path}"])
+            files[path][1] = idx_out if rc2 == 0 else ""
+
+    return {p: (o, n) for p, (o, n) in files.items()}
+
+
+def _added_lines(repo, rev_args):
+    """Yield (rel_path, added_line_text) for every '+' line (excluding '+++')."""
+    rc, out, _ = run(["git", "-C", repo, "diff", "--no-color", "-U0", *rev_args])
+    if rc != 0:
+        return
+    cur = None
+    for ln in out.splitlines():
+        if ln.startswith("+++ "):
+            p = ln[4:].split("\t")[0].strip()
+            cur = p[2:] if p.startswith("b/") else None
+        elif ln.startswith("+") and not ln.startswith("+++") and cur:
+            yield cur, ln[1:]
+
+
+def check_truncation_and_shrink(repo, commit_sha_or_none, pairs, is_precommit=False):
+    """CSO Guard 1 (Wave DM-11): anti-truncation + >15% shrink gate.
+
+    Returns a list of violation dicts (empty == clean):
+      - truncation_marker: any ADDED line matching a truncation marker regex.
+        NEVER exemptible (Provenance-Exempt does not suppress it).
+      - unexpected_byte_collapse_gt_15pct: modified file in SHRINK_GATE_EXTS with
+        old_len >= 1024 and new_len * 100 < old_len * 85, unless a
+        `Size-Shrink-Allow: <rel_path> (<reason>)` trailer permits it. In cmd_lint
+        the trailer is honored ONLY when Executed-By != Adjudicated-By and
+        Adjudicated-By != "pending".
+
+    commit_sha_or_none: commit to scan (lint mode) or None.
+    pairs: parsed trailers of that commit/message.
+    is_precommit: True -> scan the staged index diff instead (check-message mode).
+    """
+    violations = []
+    trunc_res = _truncation_res()
+
+    if is_precommit:
+        rev_args = ["--cached"]
+    elif commit_sha_or_none:
+        rc, parent_sha, _ = run(["git", "-C", repo, "rev-parse",
+                                 f"{commit_sha_or_none}^1"])
+        if rc != 0:
+            # Root commit: no parent; diff against empty tree.
+            rev_args = ["4b825dc642cb6eb9a060e54bf8d69288fbee4904", commit_sha_or_none]
+        else:
+            rev_args = [parent_sha.strip(), commit_sha_or_none]
+    else:
+        return violations
+
+    # --- Gate 1: truncation markers on added lines (non-exemptible) ---
+    seen_trunc = set()
+    for path, text in _added_lines(repo, rev_args):
+        if path in seen_trunc:
+            continue
+        for rx in trunc_res:
+            if rx.search(text):
+                seen_trunc.add(path)
+                violations.append({
+                    "type": "truncation_marker",
+                    "path": path,
+                    "detail": f"added line matches {rx.pattern}",
+                    "exemptible": False,
+                })
+                break
+
+    # --- Gate 2: >15% byte collapse on gated extensions ---
+    for path, (old, new) in _diff_files(repo, rev_args).items():
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in SHRINK_GATE_EXTS or old is None or new is None:
+            continue
+        old_len = len(old.encode("utf-8"))
+        new_len = len(new.encode("utf-8"))
+        if old_len < 1024:
+            continue
+        if new_len * 100 >= old_len * 85:
+            continue  # shrink <= 15% (or growth) -> fine
+        allowed = False
+        if is_precommit:
+            # pre-commit hook has no adjudication context; trailer alone suffices
+            allowed = _shrink_allowed_by_trailer(pairs, path)
+        else:
+            d = dict(pairs)
+            executed = (d.get("Executed-By") or "").strip()
+            adjudicated = (d.get("Adjudicated-By") or "").strip()
+            if executed and adjudicated and executed != adjudicated \
+                    and adjudicated.lower() != "pending":
+                allowed = _shrink_allowed_by_trailer(pairs, path)
+        if not allowed:
+            violations.append({
+                "type": "unexpected_byte_collapse_gt_15pct",
+                "path": path,
+                "detail": f"{old_len} -> {new_len} bytes ({(1 - new_len / old_len) * 100:.1f}% shrink)",
+                "exemptible": True,
+            })
+
+    return violations
+
+
+def _shrink_allowed_by_trailer(pairs, rel_path):
+    """Check if a Size-Shrink-Allow trailer permits this path.
+
+    Honors the trailer ONLY when Executed-By != Adjudicated-By and
+    Adjudicated-By is not 'pending'. Returns True if allowed, False otherwise.
+    """
+    d = dict(pairs)
+    executed = (d.get("Executed-By") or "").strip()
+    adjudicated = (d.get("Adjudicated-By") or "").strip()
+
+    # Gate: only honor when Executed-By != Adjudicated-By AND Adjudicated-By != "pending"
+    if not executed or not adjudicated:
+        return False
+    if executed == adjudicated:
+        return False
+    if adjudicated.lower() == "pending":
+        return False
+
+    # Parse Size-Shrink-Allow trailers (can be multiple)
+    allowed_paths = []
+    for k, v in pairs:
+        if k == SIZE_SHRINK_ALLOW_KEY:
+            # Format: <rel_path> (<reason>)
+            m = re.match(r"^([^\s]+)\s*\(", v.strip())
+            if m:
+                allowed_paths.append(m.group(1))
+
+    # Normalize path for comparison (forward slashes, case-insensitive)
+    norm_path = rel_path.replace("\\", "/").lower()
+    return any(ap.lower() == norm_path for ap in allowed_paths)
+
