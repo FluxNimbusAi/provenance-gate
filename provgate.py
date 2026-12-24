@@ -106,6 +106,20 @@ def cmd_lint(repo, rev_range, max_n, as_json, since):
         else:
             skipped[v["status"]] += 1
 
+    # Wave DM-11: truncation + shrink gate (CSO Guard 1) per non-merge commit.
+    for c in load_commits(repo, rev_range, max_n):
+        if len(c["parents"].split()) > 1:  # skip merge commits
+            continue
+        pairs = interpret_trailers(repo, c["msg"])
+        tvs = schema.check_truncation_and_shrink(repo, c["full"], pairs)
+        for t in tvs:
+            violations.append({
+                "sha": c["short"],
+                "subject": c["subject"],
+                "reasons": [f"{t['type']}: {t['path']} ({t['detail']})"],
+                "status": "violations",
+            })
+
     for path, pat in residue_hits(repo):
         residue.append({"path": path, "pattern": pat})
 
@@ -168,6 +182,18 @@ def cmd_check_message(path):
         print("  See TRAILER_SCHEMA.md; emergency skip: add trailer "
               "'Provenance-Exempt: <reason>'", file=sys.stderr)
         return 1
+
+    # Wave DM-11: anti-truncation gate on the commit MESSAGE itself (CSO Guard 1).
+    # Byte-shrink gating stays in `provgate lint` (range mode); check-message must not
+    # scan the staged diff, or it self-rejects legitimate provenance commits that add
+    # gate code whose diff lines contain split-marker source patterns.
+    for rx in schema._truncation_res():
+        m = rx.search(msg)
+        if m:
+            print(f"commit-msg REJECTED (truncation_marker): message line matches {rx.pattern}",
+                  file=sys.stderr)
+            return 1
+
     print(f"commit-msg ok ({status})")
     return 0
 
