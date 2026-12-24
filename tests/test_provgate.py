@@ -539,6 +539,9 @@ class AntiTruncationShrink(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         subprocess.run(["git", "init", "-q", self.tmp], check=True)
+        # Configure local git author for Linux CI (run 51665341545 fix)
+        subprocess.run(["git", "-C", self.tmp, "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", self.tmp, "config", "user.email", "test@example.com"], check=True)
         # Large baseline file (>1024 bytes, .md gated ext) so shrink gate applies.
         self.big = ("lorem ipsum dolor sit amet " * 80) + "\n"
         with open(os.path.join(self.tmp, "doc.md"), "w", encoding="utf-8") as f:
