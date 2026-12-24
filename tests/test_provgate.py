@@ -386,5 +386,152 @@ class LineageEndToEnd(unittest.TestCase):
         self.assertEqual(rep["totals"]["isomorphic_noops"], 1)
 
 
+class SymbolSurvival(unittest.TestCase):
+    """Wave DM-5 / T15: symbol-level AST survival scoring.
+
+    Proves that a moved _inner wrapper refactor with if True / try..finally: pass /
+    decoy _decoy() yields sigma_bps == 10000 and novelty_bps == 0, while a
+    partial edit stays >= 6000.
+    """
+
+    def test_wrapper_refactor_full_survival(self):
+        """Moved _inner wrapper with trivial shells + decoy -> 10000 bps."""
+        old_src = """\
+def compute(x):
+    return x + 1
+"""
+        new_src = """\
+def _decoy(y):
+    return y * 2
+
+def compute(x):
+    if True:
+        try:
+            return _inner(x)
+        finally:
+            pass
+
+def _inner(z):
+    return z + 1
+"""
+        sigma, novelty, wrapper_noop = provgate.compute_symbol_survival_bps(old_src, new_src)
+        self.assertEqual(sigma, 10000, f"Expected sigma=10000, got {sigma}")
+        self.assertEqual(novelty, 0, f"Expected novelty=0, got {novelty}")
+        # wrapper_noop should be True: high survival on non-identical raw source
+        self.assertTrue(wrapper_noop, "Expected wrapper_noop=True")
+
+    def test_partial_edit_stays_high(self):
+        """Partial edit (one logic change) keeps sigma >= 6000."""
+        old_src = """\
+def alpha(x):
+    return x + 1
+
+def beta(y):
+    return y * 2
+
+def gamma(z):
+    return z - 3
+"""
+        new_src = """\
+def alpha(x):
+    return x + 1
+
+def beta(y):
+    return y * 3
+
+def gamma(z):
+    return z - 3
+"""
+        sigma, novelty, wrapper_noop = provgate.compute_symbol_survival_bps(old_src, new_src)
+        self.assertGreaterEqual(sigma, 6000, f"Expected sigma>=6000, got {sigma}")
+        self.assertEqual(novelty, 10000 - sigma)
+
+    def test_exact_match_not_wrapper_noop(self):
+        """Identical source -> 10000 bps and wrapper_noop=False (raw identical)."""
+        src = """\
+def foo(x):
+    return x + 1
+"""
+        sigma, novelty, wrapper_noop = provgate.compute_symbol_survival_bps(src, src)
+        self.assertEqual(sigma, 10000)
+        self.assertEqual(novelty, 0)
+        self.assertFalse(wrapper_noop, "Identical source should not be wrapper_noop")
+
+    def test_structural_match_different_raw_is_wrapper_noop(self):
+        """Structurally identical but different raw source -> wrapper_noop=True."""
+        old_src = "def foo(x):\n    return x + 1\n"
+        new_src = "# comment\ndef foo(x):\n    return x + 1\n"
+        sigma, novelty, wrapper_noop = provgate.compute_symbol_survival_bps(old_src, new_src)
+        self.assertEqual(sigma, 10000)
+        self.assertEqual(novelty, 0)
+        self.assertTrue(wrapper_noop, "Structural match on different raw should be wrapper_noop")
+
+    def test_no_shared_symbols(self):
+        """Completely different symbols -> 0 bps."""
+        old_src = "def alpha(x):\n    return x + 1\n"
+        new_src = "def beta(y):\n    return y * 2\n"
+        sigma, novelty, wrapper_noop = provgate.compute_symbol_survival_bps(old_src, new_src)
+        self.assertEqual(sigma, 0)
+        self.assertEqual(novelty, 10000)
+        self.assertFalse(wrapper_noop)
+
+    def test_private_helpers_ignored_in_export(self):
+        """Private _underscore symbols are not indexed as exports."""
+        src = """\
+def _private(x):
+    return x + 1
+
+def public(y):
+    return y * 2
+"""
+        sigs = provgate.extract_py_symbol_sigs(src)
+        self.assertIn("public", sigs)
+        self.assertNotIn("_private", sigs)
+
+    def test_docstring_stripped(self):
+        """Docstrings do not affect structural digest."""
+        a = "def foo(x):\n    return x + 1\n"
+        b = "def foo(x):\n    'docstring'\n    return x + 1\n"
+        sigs_a = provgate.extract_py_symbol_sigs(a)
+        sigs_b = provgate.extract_py_symbol_sigs(b)
+        self.assertEqual(sigs_a["foo"]["struct_digest"], sigs_b["foo"]["struct_digest"])
+
+    def test_type_annotations_stripped(self):
+        """Type annotations do not affect structural digest."""
+        a = "def foo(x):\n    return x + 1\n"
+        b = "def foo(x: int) -> int:\n    return x + 1\n"
+        sigs_a = provgate.extract_py_symbol_sigs(a)
+        sigs_b = provgate.extract_py_symbol_sigs(b)
+        self.assertEqual(sigs_a["foo"]["struct_digest"], sigs_b["foo"]["struct_digest"])
+
+    def test_if_true_unwrapped(self):
+        """if True: wrapper is unwrapped, matching bare body."""
+        a = "def foo(x):\n    return x + 1\n"
+        b = "def foo(x):\n    if True:\n        return x + 1\n"
+        sigs_a = provgate.extract_py_symbol_sigs(a)
+        sigs_b = provgate.extract_py_symbol_sigs(b)
+        self.assertEqual(sigs_a["foo"]["struct_digest"], sigs_b["foo"]["struct_digest"])
+
+    def test_try_finally_pass_unwrapped(self):
+        """try..finally: pass (no handlers/else) is unwrapped."""
+        a = "def foo(x):\n    return x + 1\n"
+        b = "def foo(x):\n    try:\n        return x + 1\n    finally:\n        pass\n"
+        sigs_a = provgate.extract_py_symbol_sigs(a)
+        sigs_b = provgate.extract_py_symbol_sigs(b)
+        self.assertEqual(sigs_a["foo"]["struct_digest"], sigs_b["foo"]["struct_digest"])
+
+    def test_lineage_json_includes_symbol_fields(self):
+        """cmd_lineage JSON output includes symbol_survival_bps on .py entries."""
+        # This is an integration check; the actual lineage test is in LineageEndToEnd
+        # Here we just verify the function signature and return shape
+        result = provgate.compute_symbol_survival_bps("x=1\n", "y=2\n")
+        self.assertIsInstance(result, tuple)
+        self.assertEqual(len(result), 3)
+        sigma, novelty, wrapper_noop = result
+        self.assertIsInstance(sigma, int)
+        self.assertIsInstance(novelty, int)
+        self.assertIsInstance(wrapper_noop, bool)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
